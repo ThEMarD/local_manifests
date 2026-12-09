@@ -1,0 +1,4 @@
+# Local settings for this machine only; never commit them.
+.notify-topic
+.build-report-url
+.build-report-token

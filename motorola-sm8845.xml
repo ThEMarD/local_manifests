@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<manifest>
+  <!-- device trees -->
+  <project name="moto-sm8845/android_device_motorola_avr" path="device/motorola/avr" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/android_device_motorola_sm8845-common" path="device/motorola/sm8845-common" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/android_device_motorola_vantage" path="device/motorola/vantage" remote="github" revision="lineage-24.0-wip1"/>
+
+  <!-- kernel -->
+  <project name="moto-sm8845/android_kernel_motorola_sm8845" path="kernel/platform/kernel-6.12/vendor/motorola/sm8845" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/android_kernel_motorola_sm8845-devicetrees" path="kernel/platform/kernel-6.12/vendor/motorola/sm8845-devicetrees" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/android_kernel_motorola_sm8845-modules" path="kernel/platform/kernel-6.12/vendor/motorola/sm8845-modules" remote="github" revision="lineage-24.0-wip1"/>
+
+  <!-- vendor -->
+  <project name="moto-sm8845/proprietary_vendor_motorola_avr" path="vendor/motorola/avr" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/proprietary_vendor_motorola_sm8845-common" path="vendor/motorola/sm8845-common" remote="github" revision="lineage-24.0-wip1"/>
+  <project name="moto-sm8845/proprietary_vendor_motorola_vantage" path="vendor/motorola/vantage" remote="github" revision="lineage-24.0-wip1"/>
+</manifest>

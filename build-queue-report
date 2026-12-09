@@ -1,0 +1,2378 @@
+#!/usr/bin/env python3
+"""Report this machine's AOSP build queue and terminal output to the profile site.
+
+The queue is read from /proc, not from `ps`: every build runs as `flock -o
+/tmp/android-build.lock <tree>/android-build.sh <lunch> <targets>`, and each such
+process becomes one row of AGE, PID, TREE and BUILD. ps silently drops rows when
+the box is short of memory, and a row it dropped took the running build's elapsed
+time with it; /proc never drops one. Which row is the build running — rather than
+a waiter — comes from the lock holder when it is visible, and otherwise from which
+build's process tree is spending CPU. Nothing in android-build.sh has to change
+for a build to appear; the hook described below only adds its output.
+
+Output comes from the file the build names itself: android-build.sh exports
+BUILD_LOG — <tree>/<codename>_<make|targets>.log, or whatever the caller set —
+before it takes the lock, so a build's log is read from that build's own
+environment instead of being guessed from the tree, the out dir, or whichever
+file looks freshest. A BUILD_LOG inherited from the shell is not passed on when
+it names a file other than the one the target list gives — a stale export left
+from another device's build — so `m bacon` cannot be logged into zippo_make.log.
+It is read as it grows, so a build shows up in the site's
+terminal whether or not this reporter started it:
+
+    tools/build-queue-report.py run ~/android/lineage-24.0 lineage_dubai-cp2a-userdebug bootimage
+
+runs <tree>/android-build.sh exactly as you would, pushes a snapshot every ten
+seconds while it runs, and still tees stdout to ~/.cache/build-queue/logs/ in case
+a tree writes only there. The next build truncates that log or keeps appending to
+it, so a build that nobody wrapped gets its own part of the file copied while it
+runs, no more than every half minute; when the build ends the copy becomes its
+history entry and the tab keeps its output. Any log that drops out of the history
+is deleted, so ~/.cache/build-queue/logs stays bounded.
+
+To stop remembering that wrapper, install the hook into each tree once:
+
+    tools/build-queue-report.py install ~/android/lineage-24.0 ~/android/lineage-23.2
+
+It inserts one guarded block at the top of <tree>/android-build.sh, ahead of the
+tree's own flock, that re-runs the script through `run`. Nothing else in the
+script changes: a missing reporter, or BUILD_QUEUE_OFF=1, falls straight through
+to a normal build, and the block names itself so installing again is a no-op.
+--dry-run shows the patched head of the file instead of writing it.
+
+A build that never passed through `run` — started by hand in a tree with no hook
+— is recorded too: when its ps row is gone from a snapshot it is written into the
+history as `ended`, since nothing here saw whether it worked.
+
+Other commands:
+
+    tools/build-queue-report.py setup   install here, store the token, test push
+    tools/build-queue-report.py setup --service
+                                        also run `watch` as a systemd user service, so the
+                                        queue keeps reporting with no shell open and after
+                                        a reboot
+    tools/build-queue-report.py push    one snapshot and exit
+    tools/build-queue-report.py watch   a snapshot every ten seconds until stopped
+    tools/build-queue-report.py dry-run print the snapshot instead of sending it
+
+    tools/build-queue-report.py stale
+                                        check a tree's out dir for artifacts an
+                                        older sync left behind: a dex jar older
+                                        than the classes it was built from,
+                                        classes compiled long before their dex,
+                                        boot-jar classpath entries with no dex,
+                                        and dependencies that never produced a
+                                        jar. --variants also compares the class
+                                        sets each variant merged. Exits 1 when
+                                        anything is flagged, so it can gate a
+                                        script; --json prints the findings.
+
+Any command accepts --dry-run, which prints the JSON it would post and sends
+nothing — the way to check detection on the build machine before anything leaves
+it. No token is read in that mode.
+
+Environment:
+
+    BUILD_REPORT_URL      site origin, e.g. https://marc-bourgoin-profile-dc65cb.freebuff.site.
+                          Falls back to a .build-report-url file beside this script, which
+                          `setup` writes so later commands need no exports.
+    BUILD_REPORT_TOKEN    shared secret; the site holds the same value as a Worker secret.
+                          Falls back to a .build-report-token file beside this script.
+    BUILD_REPORT_HOST     label the site shows (default "build machine")
+    BUILD_QUEUE_STATE     where logs and history live (default ~/.cache/build-queue)
+    BUILD_QUEUE_LOCK      lock every build waits on (default /tmp/android-build.lock)
+    BUILD_QUEUE_REPORTER  path the hook calls (default ~/.local/bin/build-queue-report)
+    BUILD_QUEUE_OFF       set to anything to run a build unwrapped, once
+"""
+
+from __future__ import annotations
+
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+
+HOOK_MARK = "# build-queue-report hook"
+
+# Inserted at the top of android-build.sh, ahead of the tree's own flock, so the
+# reporter can own the script before the lock is taken. POSIX sh syntax: the
+# script's shebang decides the shell and may not be bash.
+HOOK = """# build-queue-report hook — added by `build-queue-report install`; delete this block to stop.
+if [ -z "${BUILD_QUEUE_WRAPPED:-}" ] && [ -z "${BUILD_QUEUE_OFF:-}" ]; then
+  reporter="${BUILD_QUEUE_REPORTER:-$HOME/.local/bin/build-queue-report}"
+  if [ -x "$reporter" ]; then
+    BUILD_QUEUE_WRAPPED=1
+    export BUILD_QUEUE_WRAPPED
+    exec "$reporter" run "$(cd "$(dirname "$0")" && pwd -P)" "$@"
+  fi
+fi
+
+"""
+
+LOCK = Path(os.environ.get("BUILD_QUEUE_LOCK", "/tmp/android-build.lock"))
+STATE = Path(os.environ.get("BUILD_QUEUE_STATE", Path.home() / ".cache" / "build-queue"))
+LOGS = STATE / "logs"
+CURRENT_DIR = STATE / "current"
+HISTORY = STATE / "history.json"
+SAMPLES = STATE / "samples.json"
+RUNNING = STATE / "running.json"
+SEEN = STATE / "seen.json"
+STARTS = STATE / "starts.json"
+
+# The site this tool reports to when nothing says otherwise. `setup` writes the
+# value it verified into .build-report-url, so `watch` works in a fresh shell and
+# inside tmux without exports.
+DEFAULT_URL = "https://marc-bourgoin-profile-dc65cb.freebuff.site"
+BESIDE = Path(__file__).resolve().parent
+
+
+def beside(name: str) -> str:
+    try:
+        return (BESIDE / name).read_text().strip()
+    except OSError:
+        return ""
+
+
+URL = (os.environ.get("BUILD_REPORT_URL", "") or beside(".build-report-url")).rstrip("/")
+HOST_LABEL = os.environ.get("BUILD_REPORT_HOST", "build machine")
+TAIL_BYTES = int(os.environ.get("BUILD_REPORT_TAIL_BYTES", "24000"))
+PUSH_SECONDS = int(os.environ.get("BUILD_REPORT_SECONDS", "10"))
+
+RECENT = 5
+RECENT_TAIL_BYTES = 6000
+
+# A page never shows more than the end of a log — 24 KB for the running build,
+# 6 KB for a finished one — so a copy keeps this much and no more.
+LOG_KEEP = 64 * 1024
+
+# The running build's log is copied only when it changed, and no more often than
+# this. On a long build that is a few kilobytes a minute, not half a megabyte
+# every ten seconds.
+LIVE_SECONDS = 30
+
+DRY_RUN = False
+TOKEN_OVERRIDE = ""
+
+LUNCH_RE = re.compile(r"lineage_([A-Za-z0-9_]+?)-[A-Za-z0-9_.-]+")
+
+# What a target cannot put in a filename becomes '-', exactly as the wrapper does.
+NAME_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def token() -> str:
+    if TOKEN_OVERRIDE:
+        return TOKEN_OVERRIDE
+    value = os.environ.get("BUILD_REPORT_TOKEN", "").strip()
+    if value:
+        return value
+    return beside(".build-report-token")
+
+
+def hms(seconds) -> str:
+    """00:12:34 — the form build-queue.sh's ELAPSED column prints."""
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def scrub(text: str) -> str:
+    """Keep local layout and hostnames out of a public page."""
+    if not text:
+        return ""
+    home = str(Path.home())
+    text = text.replace(home + "/", "~/")
+    text = re.sub(r"/home/[^/\s]+/", "~/", text)
+    text = re.sub(r"/media/[^/\s]+/[^/\s]+/android/", "~/android/", text)
+    text = re.sub(r"/media/[^/\s]+/[^/\s]+/", "~/", text)
+    host = os.uname().nodename
+    if host:
+        text = text.replace(host, HOST_LABEL)
+    return text
+
+
+def tail(path, limit: int, start: int = 0) -> str:
+    """The last `limit` bytes of a log, never reaching back before `start`."""
+    if not path:
+        return ""
+    cut = 0
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            cut = max(start, size - limit)
+            handle.seek(cut)
+            data = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    if cut > start and "\n" in data:
+        data = data.split("\n", 1)[1]
+    return scrub(data)
+
+
+def build_env(pid: int) -> dict:
+    """The environment the build was started with."""
+    if not pid:
+        return {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        key, _, value = item.partition(b"=")
+        if key and value:
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env
+
+
+def build_log_path(pid: int):
+    """The log this build writes, from the build's own environment.
+
+    android-build.sh resolves $TREE/<codename>_<make|targets>.log — or the
+    BUILD_LOG it was handed — and exports it before it re-execs under flock, so
+    the row that is running, or still waiting for the lock, names the file it
+    writes. Nothing is inferred from the tree, the out dir or which log happens
+    to look freshest, so one build's log cannot be read in another's place.
+    """
+    value = build_env(pid).get("BUILD_LOG")
+    return Path(value) if value else None
+
+
+def quiet_seconds(path, since: int) -> int:
+    """How long a build has printed nothing, in seconds.
+
+    A build that is compiling one huge step, or that has hung, prints nothing
+    either way; the page is told how long and decides what to make of it. Counted
+    from when the build took the lock, not from the ps row that waited behind
+    others for it, and never from a tree's log that is older than the build — the
+    previous build's output is not this one's silence.
+    """
+    last = since / 1000
+    try:
+        if path:
+            last = max(last, path.stat().st_mtime)
+    except OSError:
+        pass
+    return max(0, int(time.time() - last))
+
+
+def tail_bytes(path, limit: int, start: int = 0) -> bytes:
+    if not path:
+        return b""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(min(max(start, size - limit), size))
+            return handle.read()
+    except OSError:
+        return b""
+
+
+# Bytes kept before a recorded boundary, to tell an appended log from a new one.
+GUARD = 64
+
+
+def load_starts() -> dict:
+    """Where the last build in each tree ended, and so where the next begins."""
+    try:
+        data = json.loads(STARTS.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: (value["size"], value.get("guard") or "")
+        for key, value in data.items()
+        if isinstance(value, dict) and isinstance(value.get("size"), int)
+    }
+
+
+def save_starts(starts: dict) -> None:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        STARTS.write_text(
+            json.dumps({key: {"size": size, "guard": guard} for key, (size, guard) in starts.items()})
+        )
+    except OSError:
+        pass
+
+
+def guard_at(path, size: int) -> str:
+    """The few bytes just before `size`, as proof the file was not rewritten."""
+    if size <= 0:
+        return ""
+    at = max(0, size - GUARD)
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(at)
+            return handle.read(size - at).hex()
+    except OSError:
+        return ""
+
+
+def mark_start(path, size: int) -> None:
+    """Record where a build's output begins (or, at its end, where the next does).
+
+    Keyed by the log file, not the tree: the file is what the offsets measure.
+    """
+    if not path:
+        return
+    key = str(path)
+    record = (size, guard_at(path, size))
+    starts = load_starts()
+    if starts.get(key) != record:
+        starts[key] = record
+        save_starts(starts)
+
+
+def log_start(path, info=None) -> int:
+    """Byte offset in a build log where the running build's output begins.
+
+    android-build.sh may truncate the log when a build starts, or keep appending
+    to it. The size the last build ended at is the line between the two, and the
+    bytes just before it say which happened: still there means the log was
+    appended to, changed means it was rewritten and the build owns all of it. A
+    shorter file was truncated too. With no record at all — the first build seen
+    with this log — the build starts at the current end, so output that is already
+    there is never passed off as its own.
+    """
+    if not path:
+        return 0
+    try:
+        size = (info or path.stat()).st_size
+    except OSError:
+        return 0
+    record = load_starts().get(str(path))
+    if record is None:
+        return size
+    at, guard = record
+    if at > size:
+        return 0
+    if guard and guard_at(path, at) != guard:
+        return 0
+    return at
+
+
+def reporter_owns(proc, meta) -> bool:
+    """True when this build is inside a `run`, whose log outlives the file.
+
+    Matched by process tree, not by tree and target: a wrapped build waiting for
+    the lock carries the same tree and target as the one running.
+    """
+    pid = proc.get("pid") or 0
+    return bool(pid) and any(is_descendant(job_pid, pid) for job_pid in meta)
+
+
+# Last copy per pid: (size, mtime_ns, monotonic seconds).
+LIVE_WRITTEN = {}
+
+
+def snapshot_live(proc) -> None:
+    """Keep the end of the running build's log while it runs.
+
+    android-build.sh truncates that log when the next build starts, so the only
+    way a build that ends between two snapshots still has output is to have
+    copied the file while that build was the one running.
+    """
+    path = Path(proc["log"]) if proc.get("log") else build_log_path(proc.get("pid") or 0)
+    if path is None:
+        return
+    try:
+        info = path.stat()
+    except OSError:
+        return
+    if not info.st_size:
+        return
+
+    last = LIVE_WRITTEN.get(proc["pid"])
+    if last:
+        if last[:2] == (info.st_size, info.st_mtime_ns):
+            return
+        if time.monotonic() - last[2] < LIVE_SECONDS:
+            return
+
+    start = log_start(path, info)
+    mark_start(path, start)
+    data = tail_bytes(path, LOG_KEEP, start)
+    if not data:
+        return
+    try:
+        LOGS.mkdir(parents=True, exist_ok=True)
+        (LOGS / f"live-{proc['pid']}.live").write_bytes(data)
+        LIVE_WRITTEN[proc["pid"]] = (info.st_size, info.st_mtime_ns, time.monotonic())
+    except OSError:
+        pass
+
+
+def lock_holder():
+    """PID holding the flock on LOCK, straight from /proc/locks."""
+    try:
+        inode = LOCK.stat().st_ino
+    except OSError:
+        return None
+    try:
+        lines = Path("/proc/locks").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6 or parts[1] != "FLOCK":
+            continue
+        if not parts[5].endswith(f":{inode}"):
+            continue
+        try:
+            pid = int(parts[4])
+        except ValueError:
+            continue
+        if pid > 0:
+            return pid
+    return None
+
+
+def device_of(command: str) -> str:
+    match = LUNCH_RE.search(command or "")
+    return match.group(1) if match else ""
+
+
+def log_name(targets) -> str:
+    """The name android-build.sh gives a log: `make` for a plain build — which it
+    re-execs as `m bacon` — else the targets joined with '-'."""
+    return NAME_SAFE.sub("-", "-".join(targets)) if targets else "make"
+
+
+def parent_of(pid: int) -> int:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        return int(stat[stat.rfind(")") + 2 :].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def boot_ms() -> int:
+    """Milliseconds since boot — the clock ps derives etimes from.
+
+    Not /proc/stat's btime: it is stored in whole seconds and moves when the wall
+    clock is stepped (it shifted by a second during one build here), which would
+    jump a running build's elapsed time with it.
+    """
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+
+
+def proc_start(pid: int):
+    """When a process started, in ms since boot, from /proc alone.
+
+    Field 22 of /proc/<pid>/stat is the start in clock ticks, which is what ps
+    turns into etimes; every tool showing a build's elapsed time counts from here,
+    so there is one clock rather than two.
+    """
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat[stat.rfind(")") + 2 :].split()
+        ticks = int(fields[19])  # field 22: start time in clock ticks
+        per_second = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+    return int(ticks * 1000 / per_second)
+
+
+def lock_start(pid: int):
+    """When the lock holder's build began, from /proc, in ms since boot.
+
+    flock spawns that child only once it holds the lock, so its start is the
+    build's start — the exact instant build-queue.sh's ELAPSED counts from. None
+    while the holder is still queued, since it has no child to have started.
+    """
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+    except OSError:
+        return None
+    if not children or not children[0].isdigit():
+        return None
+    return proc_start(int(children[0]))
+
+
+def build_args(tokens: list):
+    """(script, targets) if this command line queues a build on LOCK, else None.
+
+    Matched as whole arguments, so neither the `watch` line that prints the table
+    nor a grep for the lock is mistaken for a build. One parser, so a row read
+    here and the same process read again from /proc mean the same thing.
+    """
+    if not tokens or os.path.basename(tokens[0]) != "flock" or str(LOCK) not in tokens:
+        return None
+    script_at = next(
+        (i for i, token in enumerate(tokens) if os.path.basename(token) == "android-build.sh"),
+        None,
+    )
+    if script_at is None:
+        return None
+    return tokens[script_at], " ".join(tokens[script_at + 1 :]).strip()
+
+
+def queue_rows():
+    """Every build queued on LOCK, read from /proc instead of from `ps`.
+
+    ps drops rows when the box is short of memory — on 28 Nov a running build
+    vanished from its own table — and a row that is missing from here takes the
+    build's elapsed time with it. /proc always has the process, and its cmdline is
+    the untruncated argument list. `comm` is read first so that only a process
+    actually named flock has its command line read at all: every cmdline on the
+    box is a second, every comm a tenth of one.
+
+    Each row carries AGE (the flock's own start, so the time spent waiting for the
+    lock is included), PID, TREE (the directory holding the script) and BUILD (what
+    the script was asked to build). Only a flock invocation on the build lock
+    counts, matched as whole arguments rather than by substring.
+    """
+    rows = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_text().strip() != "flock":
+                continue
+            argv = (entry / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+
+        found = build_args([token.decode("utf-8", "replace") for token in argv if token])
+        if not found:
+            continue
+        script, build = found
+        started = proc_start(int(entry.name))
+        if started is None:
+            continue
+
+        rows.append(
+            {
+                "pid": int(entry.name),
+                "startedAt": now_ms() - (boot_ms() - started),
+                "tree": os.path.basename(os.path.dirname(os.path.abspath(script))) or LOCK.parent.name,
+                "build": build,
+                "device": device_of(build),
+            }
+        )
+
+    # Oldest first — the order waiting builds actually run in, which is the reverse
+    # of the table's `sort -n`.
+    rows.sort(key=lambda row: row["startedAt"])
+    return rows
+
+
+def process_table():
+    """pid -> (parent pid, cpu ticks) for every process on the box."""
+    table = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2 :].split()
+        try:
+            table[pid] = (int(fields[1]), int(fields[11]) + int(fields[12]))
+        except (IndexError, ValueError):
+            continue
+    return table
+
+
+def subtree_ticks(pid: int, table) -> int:
+    """CPU spent by a build and everything it forked.
+
+    The wrapper itself sits near zero while ninja and soong do the work, so a
+    build's own ticks say little; its children's say everything."""
+    children = {}
+    for child, (parent, _) in table.items():
+        children.setdefault(parent, []).append(child)
+
+    total = 0
+    seen = set()
+    stack = [pid]
+    while stack:
+        current = stack.pop()
+        if current in seen or current not in table:
+            continue
+        seen.add(current)
+        total += table[current][1]
+        stack.extend(children.get(current, []))
+    return total
+
+
+def load_samples() -> dict:
+    try:
+        data = json.loads(SAMPLES.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_samples(samples: dict) -> None:
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        SAMPLES.write_text(json.dumps({key: value for key, value in samples.items() if key.isdigit()}))
+    except OSError:
+        pass
+
+
+def load_running() -> dict:
+    """The build that was executing at the last snapshot, and since when."""
+    try:
+        data = json.loads(RUNNING.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_running(pid, since: int) -> None:
+    """The build that was executing at the last snapshot, and since when.
+
+    `since` records the instant the clock counts from — readable for an operator
+    without the site — but it is never counted from: each snapshot re-derives it,
+    so a stale value cannot move a build's elapsed time.
+    """
+    data = {"pid": pid, "since": since}
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        RUNNING.write_text(json.dumps(data))
+    except OSError:
+        pass
+
+
+def load_seen() -> dict:
+    try:
+        rows = json.loads(SEEN.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["pid"]: row
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("pid"), int)
+    }
+
+
+def record_finishes(procs) -> None:
+    """Write a history entry for every build whose row just disappeared.
+
+    `run` knows a build's exit status and output because it started the build;
+    a build started by hand leaves nothing but its process, so its disappearance
+    between two snapshots is all the evidence there is. That is enough for the
+    finished list — target, tree and how long it ran — but not for calling it a
+    success, so it is recorded as `ended`.
+    """
+    seen = load_seen()
+    alive = {proc["pid"] for proc in procs}
+    now = now_ms()
+    entries = history()
+    added = []
+
+    for pid, row in seen.items():
+        if pid in alive:
+            continue
+        # A build whose process is still there has not ended: reading a momentary
+        # gap in the scan as a finish would write a false history entry.
+        if Path(f"/proc/{pid}").exists():
+            continue
+        tree = row.get("tree", "")
+        build = row.get("build", "")
+        live = LOGS / f"live-{pid}.live"
+        # `run` writes its own entry with the log and the real exit status. A
+        # guess from a vanishing row must not sit beside it, and its copied log
+        # would only repeat what that entry already keeps.
+        if any(
+            entry.get("tree") == tree
+            and entry.get("build") == build
+            and not str(entry.get("id", "")).startswith("pid-")
+            and abs(now - (entry.get("finishedAt") or 0)) <= 180_000
+            for entry in entries + added
+        ):
+            try:
+                live.unlink()
+            except OSError:
+                pass
+            continue
+
+        # The tree's log has moved on (or been truncated) by now; the copy taken
+        # while this build was running is its output.
+        log = ""
+        LIVE_WRITTEN.pop(pid, None)
+        path = Path(row["log"]) if row.get("log") else None
+        try:
+            info = path.stat() if path else None
+        except OSError:
+            info = None
+        # A next build would have touched the file already; until something does,
+        # it is still ours.
+        still = bool(info) and time.time() - info.st_mtime >= 10
+        if live.exists():
+            # The throttle can leave the last few seconds out; read them now that
+            # nothing has complicated the file, still starting where we started.
+            if still and path:
+                fresh = tail_bytes(path, LOG_KEEP, log_start(path, info))
+                if fresh:
+                    try:
+                        live.write_bytes(fresh)
+                    except OSError:
+                        pass
+            target = LOGS / f"ended-{pid}.log"
+            try:
+                os.replace(live, target)
+                log = str(target)
+            except OSError:
+                log = ""
+
+        # Where the next build begins. A log that has gone still is exactly this
+        # build's end. One already being written to again has the next build's
+        # bytes after that end, and no snapshot can tell the two apart inside the
+        # interval since the last copy: the safe boundary is the end of the file
+        # now, so the next build loses the few seconds before it was first seen
+        # rather than inheriting this build's lines. A file shorter than this
+        # build's start was truncated, and the next build owns all of it.
+        record = load_starts().get(str(path)) if path else None
+        if info:
+            # A shorter file was truncated, so the next build owns all of it;
+            # otherwise the next build begins where this one stopped writing.
+            cut = not still and record is not None and info.st_size < record[0]
+            mark_start(path, 0 if cut else info.st_size)
+
+        added.append(
+            {
+                "id": f"pid-{pid}",
+                "tree": tree,
+                "device": row.get("device", ""),
+                "build": build,
+                "startedAt": row.get("startedAt") or now,
+                "lockedAt": row.get("lockedAt"),
+                "finishedAt": now,
+                "status": "ended",
+                "log": log,
+            }
+        )
+
+    if added:
+        try:
+            HISTORY.parent.mkdir(parents=True, exist_ok=True)
+            HISTORY.write_text(json.dumps((entries + added)[-12:], indent=2))
+            prune_logs()
+        except OSError:
+            pass
+
+    merged = []
+    for proc in procs:
+        previous = seen.get(proc["pid"]) or {}
+        merged.append(
+            {
+                "pid": proc["pid"],
+                "tree": proc.get("tree", ""),
+                "device": proc.get("device", ""),
+                "log": proc.get("log", ""),
+                "build": proc.get("build", ""),
+                "startedAt": proc["startedAt"],
+                # The lock time seen while this row was the executing build, kept
+                # for the history entry its disappearance writes. Earlier wins:
+                # the first sighting is the closest to the lock itself.
+                "lockedAt": previous.get("lockedAt") or proc.get("lockedAt"),
+            }
+        )
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        SEEN.write_text(json.dumps(merged))
+    except OSError:
+        pass
+
+    # Copies for builds that never came back: a dead pid's live file has no owner.
+    try:
+        for path in LOGS.glob("live-*.live"):
+            try:
+                pid = int(path.stem.split("-", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            if pid not in alive:
+                path.unlink()
+    except OSError:
+        pass
+
+
+def reporter_jobs() -> dict:
+    """Metadata written by `run`, keyed by the pid of the build it started.
+
+    One file per reporter process: a queued build has its own reporter running
+    while it waits, and it must not be mistaken for the one executing."""
+    jobs = {}
+    try:
+        files = sorted(CURRENT_DIR.glob("pid-*.json"))
+    except OSError:
+        return jobs
+
+    for path in files:
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        pid = data.get("pid")
+        if not isinstance(pid, int) or not Path(f"/proc/{pid}").exists():
+            try:
+                path.unlink()
+            except OSError:
+                pass
+            continue
+        jobs[pid] = data
+    return jobs
+
+
+def prune_logs() -> None:
+    """Delete logs that neither the history nor a running build still names."""
+    keep = {Path(entry["log"]) for entry in history() if entry.get("log")}
+    keep.update(Path(job["log"]) for job in reporter_jobs().values() if job.get("log"))
+    try:
+        for path in LOGS.glob("*.log"):
+            if path not in keep:
+                path.unlink()
+    except OSError:
+        pass
+
+
+def is_descendant(pid: int, ancestor: int) -> bool:
+    seen = set()
+    current = pid
+    while current > 0 and current not in seen:
+        if current == ancestor:
+            return True
+        seen.add(current)
+        current = parent_of(current)
+    return False
+
+
+def pick_running(procs, holder, previous, previous_running=None):
+    """Which build is actually executing.
+
+    The live lock holder when there is a usable one — but `flock -o` closes its
+    descriptor before running the build, so the lock can be gone, or held by a
+    parent whose pid is not the script's. Those cases are settled by CPU: the
+    build whose process tree spent ticks since the last snapshot is the one
+    running, and the others are parked in flock() and stay flat."""
+    if not procs:
+        return None
+
+    if holder:
+        if any(proc["pid"] == holder for proc in procs):
+            return holder
+        for proc in procs:
+            if is_descendant(proc["pid"], holder) or is_descendant(holder, proc["pid"]):
+                return proc["pid"]
+
+    deltas = {}
+    for proc in procs:
+        before = previous.get(str(proc["pid"]))
+        deltas[proc["pid"]] = None if before is None else proc["ticks"] - before
+
+    # Stay with the build already on screen while it keeps making progress, so two
+    # busy builds cannot swap places on alternate snapshots.
+    incumbent = next((proc for proc in procs if proc["pid"] == previous_running), None)
+    if incumbent is not None and (deltas.get(incumbent["pid"]) or 0) > 0:
+        return incumbent["pid"]
+
+    advanced = []
+    for proc in procs:
+        delta = deltas.get(proc["pid"])
+        if delta and delta > 0:
+            advanced.append((delta, proc["startedAt"], proc["pid"]))
+    if advanced:
+        advanced.sort(reverse=True)
+        return advanced[0][2]
+
+    if len(procs) == 1:
+        return procs[0]["pid"]
+    return min(procs, key=lambda proc: proc["startedAt"])["pid"]
+
+
+def history() -> list:
+    try:
+        entries = json.loads(HISTORY.read_text())
+    except (OSError, ValueError):
+        return []
+    return entries if isinstance(entries, list) else []
+
+
+def job_entry(proc, meta, running: bool, since: int = 0) -> dict:
+    """One build as the site sees it: the executing one, or a waiting one."""
+    meta = meta or {}
+    # A waiting build has written no output yet, so only the running one carries
+    # a log. The tree's own file is the live one, read from where this build
+    # began; the reporter's tee is the fallback for a script that prints only.
+    log = ""
+    quiet = None
+    elapsed = None
+    started = meta.get("startedAt") or proc["startedAt"]
+    # Watched from when it took the lock: the wait behind the others is not time
+    # this build spent building, and ps starts the row when it joins the queue.
+    locked = (since or started) if running else None
+    if running:
+        # The wrapper named this build's log before it took the lock, so the row
+        # itself says which file is being written.
+        path = Path(proc["log"]) if proc.get("log") else build_log_path(proc.get("pid") or 0)
+        if path:
+            log = tail(path, TAIL_BYTES, log_start(path))
+        if not log:
+            # A tree that prints only to stdout leaves the reporter's tee as the log.
+            tee = meta.get("log")
+            tee_path = Path(tee) if tee else None
+            if tee_path:
+                log = tail(tee_path, TAIL_BYTES)
+                path = path or tee_path
+        quiet = quiet_seconds(path, locked)
+        # How long the build itself has run. Not startedAt: ps creates the row
+        # when the build joins the queue, so counting from there would report
+        # hours of waiting behind other builds as build time.
+        elapsed = max(0, int((now_ms() - locked) / 1000))
+    return {
+        "id": meta.get("id") or f"pid-{proc['pid']}",
+        "pid": proc["pid"],
+        "tree": meta.get("tree") or proc.get("tree", ""),
+        "device": meta.get("device") or proc.get("device", ""),
+        "build": proc.get("build") or meta.get("build", ""),
+        "startedAt": started,
+        "lockedAt": locked,
+        "elapsedSeconds": elapsed,
+        "elapsed": hms(elapsed) if elapsed is not None else None,
+        "finishedAt": None,
+        "status": "running" if running else "waiting",
+        "waiting": not running,
+        "quiet": quiet,
+        "log": log,
+    }
+
+
+def payload() -> dict:
+    procs = queue_rows()
+    holder = lock_holder()
+    meta = reporter_jobs()
+
+    previous = load_samples()
+    table = process_table()
+    for proc in procs:
+        proc["ticks"] = subtree_ticks(proc["pid"], table)
+        proc["log"] = str(build_log_path(proc["pid"]) or "")
+
+    # With no usable lock and more than one build, watch them briefly instead of
+    # guessing from start order on the first snapshot.
+    if holder is None and len(procs) > 1 and any(str(proc["pid"]) not in previous for proc in procs):
+        before = {proc["pid"]: proc["ticks"] for proc in procs}
+        time.sleep(0.6)
+        table = process_table()
+        for proc in procs:
+            proc["ticks"] = subtree_ticks(proc["pid"], table)
+            previous.setdefault(str(proc["pid"]), before[proc["pid"]])
+
+    last_run = load_running()
+    running_pid = pick_running(procs, holder, previous, last_run.get("pid"))
+    save_samples({str(proc["pid"]): proc["ticks"] for proc in procs})
+    # When the executing build began: the child the lock spawns for it, which is
+    # the instant build-queue.sh's ELAPSED counts from, not the flock row, which is
+    # seconds older. Derived from that process's immutable start against the
+    # monotonic clock on every snapshot, so the clock counts up from the build's
+    # real start and nothing stored can drift. A build that waited two hours behind
+    # the others is silent from here, not from its queue row.
+    began = lock_start(running_pid) if running_pid is not None else None
+    since = now_ms() if began is None else now_ms() - (boot_ms() - began)
+    save_running(running_pid, since)
+    # Hand the executing build's lock time to the snapshot that records it as
+    # finished: `run` keeps its own, a row that vanishes has only this.
+    for proc in procs:
+        if proc["pid"] == running_pid:
+            proc["lockedAt"] = since
+
+    # Rows that were in the last snapshot and are gone from this one have
+    # finished, whether or not this reporter started them. Recorded first, so a
+    # build that has already taken over the tree's log is met with the boundary
+    # the previous build left behind.
+    record_finishes(procs)
+
+    # Copy the running tree's log before its next build can overwrite it — unless
+    # `run` started this build, in which case its own log outlives the file.
+    running_proc = next((proc for proc in procs if proc["pid"] == running_pid), None)
+    if running_proc and not reporter_owns(running_proc, meta):
+        snapshot_live(running_proc)
+
+    current = None
+    queued = []
+    for proc in procs:
+        entry = job_entry(proc, meta.get(proc["pid"]), proc["pid"] == running_pid, since)
+        if proc["pid"] == running_pid:
+            current = entry
+        else:
+            queued.append(entry)
+
+    # Detection can miss a build this reporter started; never lose it entirely.
+    if current is None and meta:
+        pid = min(meta, key=lambda key: meta[key].get("startedAt") or 0)
+        data = meta[pid]
+        proc = {
+            "pid": pid,
+            "tree": data.get("tree", ""),
+            "device": data.get("device", ""),
+            "build": data.get("build", ""),
+            "startedAt": data.get("startedAt") or now_ms(),
+        }
+        current = job_entry(proc, data, True, since)
+
+    queued.sort(key=lambda item: item["startedAt"] or 0)
+
+    recent = []
+    for entry in list(reversed(history()))[:RECENT]:
+        locked = entry.get("lockedAt")
+        ended = entry.get("finishedAt")
+        elapsed = (
+            max(0, int((ended - locked) / 1000))
+            if isinstance(locked, int) and isinstance(ended, int)
+            else None
+        )
+        recent.append(
+            {
+                "id": entry.get("id", "job"),
+                "tree": entry.get("tree", ""),
+                "device": entry.get("device", ""),
+                "build": entry.get("build", ""),
+                "startedAt": entry.get("startedAt"),
+                "lockedAt": entry.get("lockedAt"),
+                "finishedAt": entry.get("finishedAt"),
+                "elapsedSeconds": elapsed,
+                "elapsed": hms(elapsed) if elapsed is not None else None,
+                "status": entry.get("status", "done"),
+                "waiting": False,
+                "log": tail(entry.get("log"), RECENT_TAIL_BYTES),
+            }
+        )
+
+    return {
+        "host": HOST_LABEL,
+        "sentAt": now_ms(),
+        "current": current,
+        "queued": queued,
+        "recent": recent,
+    }
+
+
+def post(data: dict) -> tuple[bool, str]:
+    if DRY_RUN:
+        print(json.dumps(data, indent=2))
+        return True, ""
+    if not URL:
+        return False, "BUILD_REPORT_URL is not set"
+    secret = token()
+    if not secret:
+        return False, "BUILD_REPORT_TOKEN is not set (or put it in .build-report-token beside this script)"
+
+    request = urllib.request.Request(
+        f"{URL}/api/builds",
+        data=json.dumps(data).encode("utf-8"),
+        method="POST",
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {secret}",
+            "user-agent": "build-queue-report",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            response.read()
+        return True, ""
+    except urllib.error.HTTPError as error:
+        detail = error.read()[:200].decode("utf-8", "replace")
+        return False, f"HTTP {error.code} {detail}".strip()
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        return False, str(error)
+
+
+def push(quiet: bool = False) -> bool:
+    ok, problem = post(payload())
+    if not quiet:
+        print(f"[report] {'sent' if ok else 'failed: ' + problem}", file=sys.stderr)
+    return ok
+
+
+def cmd_push(argv: list) -> int:
+    return 0 if push() else 1
+
+
+def cmd_watch(argv: list) -> int:
+    print(f"[report] pushing every {PUSH_SECONDS}s to {URL or '(no URL)'} — Ctrl+C to stop", file=sys.stderr)
+    try:
+        while True:
+            push(quiet=True)
+            time.sleep(PUSH_SECONDS)
+    except KeyboardInterrupt:
+        return 0
+
+
+def with_hook(text: str) -> str:
+    """The script with the hook above its first executable line."""
+    lines = text.splitlines(keepends=True)
+    at = 1 if lines and lines[0].startswith("#!") else 0
+    return "".join(lines[:at]) + HOOK + "".join(lines[at:])
+
+
+def cmd_install(argv: list) -> int:
+    if not argv:
+        print("usage: build-queue-report.py install <tree-dir> [more tree dirs...]", file=sys.stderr)
+        return 2
+
+    failed = 0
+    for item in argv:
+        tree = Path(item).expanduser().resolve()
+        script = tree / "android-build.sh"
+        try:
+            text = script.read_text()
+            mode = script.stat().st_mode
+        except OSError as error:
+            print(f"[install] {tree}: {error}", file=sys.stderr)
+            failed = 1
+            continue
+
+        if HOOK_MARK in text:
+            print(f"[install] {tree.name}: already reports")
+            continue
+
+        patched = with_hook(text)
+        if DRY_RUN:
+            print(f"[install] {tree.name}: would become")
+            print("".join(patched.splitlines(keepends=True)[: len(HOOK.splitlines()) + 1]))
+            continue
+
+        temp = script.with_name(script.name + ".report-tmp")
+        try:
+            temp.write_text(patched)
+            os.chmod(temp, mode)
+            os.replace(temp, script)
+        except OSError as error:
+            print(f"[install] {tree.name}: {error}", file=sys.stderr)
+            failed = 1
+            try:
+                temp.unlink()
+            except OSError:
+                pass
+            continue
+
+        print(f"[install] {tree.name}: reporting added to android-build.sh")
+    return failed
+
+
+# --------------------------------------------------------------- stale checks
+
+STALE_GAP_HOURS = 24.0
+# The stages whose jars carry compiled classes. `aligned` is deliberately absent:
+# soong writes it on either side of dex depending on the module, so a jar there
+# can postdate the dex without meaning anything. `turbine` header jars are absent
+# too: they include classes from their dependencies, so their contents are not
+# comparable with a compiled jar's.
+STALE_CLASS_STAGES = ("javac", "combined", "jarjar", "package-check")
+STALE_DEX_STAGE = "dex"
+# A jar that has its static dependencies merged into it, newest shape first:
+# jarjar is the post-rename jar, combined the plain merge, and some modules only
+# ever get a package-check jar.
+STALE_MERGED_STAGES = ("jarjar", "combined", "package-check")
+# The stages a merged jar is built from, in chain order: `combined` for the plain
+# merge, `javac` for the module's own classes before anything was merged in.
+STALE_PRE_MERGE_STAGES = ("combined", "javac")
+# Only the java ones: no other prebuilt kind can appear in a java module's libs.
+STALE_PREBUILT_KINDS = {
+    "java_import",
+    "java_import_host",
+    "android_java_library_import",
+}
+# A variant or a stage: the walk stops there, because everything below is compiler
+# output and there are hundreds of thousands of those directories.
+STALE_VARIANT_DIR = re.compile(r"^(android_|linux_|darwin_|windows_)")
+STALE_STAGE_DIR = re.compile(
+    r"^(obj|gen|javac|dex|combined|jarjar|aligned|package-check|turbine|kati)$"
+)
+STALE_LIB_FIELDS = (
+    "static_libs",
+    "impl_only_static_libs",
+    "libs",
+    "impl_only_libs",
+)
+BP_BLOCK = re.compile(r"(?m)^[ \t]*([a-z_][a-z0-9_]*)[ \t]*\{")
+# Per section, how many findings print before the rest are only counted.
+STALE_SHOW = 20
+
+STALE_DOC = """usage: build-queue-report stale [options]
+
+Check a tree's out dir for build artifacts an earlier sync left behind, which is
+how a build fails on a class that exists in the source: the jar was merged from
+stale inputs, or a variant never merged a dependency at all. Reads only files
+already on disk; starts nothing and locks nothing.
+
+    --tree DIR        the source tree whose Android.bp files describe modules
+                      (default: the current directory)
+    --out DIR         the out dir to inspect (default: $OUT_DIR, else
+                      $OUT_DIR_COMMON_BASE/<tree name>, else <tree>/out; a
+                      relative $OUT_DIR or $OUT_DIR_COMMON_BASE is taken
+                      relative to --tree, the way soong resolves it, not
+                      relative to the current directory)
+    --gap-hours H     how far classes may precede their dex before it is worth
+                      reporting (default 24; 0 reports every gap)
+    --variants        also compare the class set each variant of a module merged;
+                      slower, since it has to read jars
+    --json            print the findings as JSON
+
+The checks, in the order they print:
+
+  dex-older-than-classes   a dex jar older than the newest class jar in its own
+                           variant: the dex cannot contain those classes.
+  merged-stale-classes     a class jar merged (combined or jarjar) long after the
+                           javac it merged: the shape the media module had, and
+                           the one that costs a build.
+  merged-without-dep-classes
+                           a merged jar (jarjar, combined or package-check) that
+                           does not contain the classes of one of its static
+                           dependencies, judged by class simple name so a jarjar
+                           repackaging is not mistaken for a missing merge. This
+                           is the conscrypt/flatbuffers shape, which a timestamp
+                           gap misses when the stale half is the older one.
+                           Dependencies named in `strip_deps` or
+                           `exclude_static_libs` are skipped (their classes are
+                           meant to be removed), and so are classes a jarjar
+                           rule renames rather than just repackages. A merged
+                           jar with no classes at all is one finding for the
+                           variant, naming the jar it should have been built
+                           from, not one finding per dependency.
+  dep-without-jar          a static or impl-only dependency of a module with dex
+                           output that produced no jar anywhere in its
+                           intermediates, so its classes cannot be in the dex.
+  boot-jar-without-dex     a jar named in a dexpreopt classpath with no dex
+                           output, so anything dexing against it gets classes
+                           from somewhere else.
+  variant-class-mismatch   (--variants) two variants of one module whose merged
+                           class sets differ beyond noise. This is what found the
+                           real fault: one variant had 12 AIDL classes, the other
+                           none, and R8 failed on the difference.
+
+    --all             list every finding instead of the first 20 per section
+
+Exit status: 0 normally, 1 when a dex is provably missing classes it was built
+from, 2 when the out dir has no soong intermediates to read. The leads that are
+listed but do not gate exit — a stale merge, a merge that dropped a dependency,
+a dependency with no jar, a variant with a different class set — are worth
+reading even when the status is 0.
+"""
+
+
+def stamp(seconds: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(seconds))
+
+
+def stale_out_dir(tree: Path, explicit: str) -> Path:
+    if explicit:
+        return Path(explicit).expanduser()
+    value = os.environ.get("OUT_DIR")
+    if value:
+        out = Path(value).expanduser()
+        # A relative OUT_DIR means relative to the tree, which is how soong
+        # reads it (android-build.sh exports the bare `out`): resolving it
+        # against the current directory made `stale` from /tmp inspect
+        # /tmp/out instead of the tree's own out dir.
+        return out if out.is_absolute() else tree / out
+    base = os.environ.get("OUT_DIR_COMMON_BASE")
+    if base:
+        base = Path(base).expanduser()
+        # Relative means relative to the tree, like OUT_DIR above: soong joins
+        # the base with the tree's own name from the tree's working directory,
+        # so resolving it against the cwd could pick a spare path that exists
+        # nowhere near the tree.
+        if not base.is_absolute():
+            base = tree / base
+        return base / tree.name
+    return tree / "out"
+
+
+def variant_index(intermediates: Path) -> dict:
+    """variant dir -> {stage: [(jar path, mtime)]}, from one pruned walk.
+
+    The walk stops at every `android_common*` directory, because a variant's jars
+    sit in the stage directories directly under it and everything below is
+    compiler scrap. That is what keeps this from reading the whole out dir.
+    """
+    index = {}
+    for root, dirs, _files in os.walk(intermediates):
+        name = os.path.basename(root)
+        if name.startswith("android_common"):
+            dirs[:] = []
+        elif STALE_VARIANT_DIR.match(name) or STALE_STAGE_DIR.match(name):
+            dirs[:] = []
+        if not name.startswith("android_common"):
+            continue
+        stages = {}
+        try:
+            children = list(os.scandir(root))
+        except OSError:
+            continue
+        for child in children:
+            if not child.is_dir(follow_symlinks=False):
+                continue
+            jars = []
+            try:
+                items = list(os.scandir(child.path))
+            except OSError:
+                continue
+            for item in items:
+                if not item.name.endswith(".jar") or not item.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    jars.append((Path(item.path), item.stat().st_mtime))
+                except OSError:
+                    continue
+            if jars:
+                stages[child.name] = jars
+        if stages:
+            index[Path(root)] = stages
+    return index
+
+
+def module_dirs(index: dict) -> dict:
+    """module name -> every intermediates directory the module was built in."""
+    dirs = {}
+    for variant in index:
+        dirs.setdefault(variant.parent.name, set()).add(variant.parent)
+    return dirs
+
+
+def check_dex_staleness(index: dict, gap_seconds: float) -> list:
+    """Dex against the javac of the same variant, never another variant's.
+
+    javac is the one stage that always precedes dex, which is why it is the
+    comparison: a compile newer than the dex proves the dex is missing classes,
+    and a compile long before the dex is the shape a stale merge leaves behind.
+    """
+    findings = []
+    for variant, stages in sorted(index.items()):
+        dex = stages.get(STALE_DEX_STAGE)
+        javac = stages.get("javac", [])
+        if not dex or not javac:
+            continue
+        dex_time = max(mtime for _, mtime in dex)
+        compiled, compiled_at = max(javac, key=lambda item: item[1])
+        if compiled_at > dex_time:
+            findings.append(
+                {
+                    "check": "dex-older-than-classes",
+                    "module": variant.parent.name,
+                    "variant": variant.name,
+                    "severity": "stale",
+                    "detail": f"javac {stamp(compiled_at)} is newer than dex "
+                    f"{stamp(dex_time)}, so the dex cannot include it",
+                }
+            )
+        # The shape that actually breaks a build: the class jar was merged again
+        # long after it was compiled, so the merge carries whatever javac produced
+        # back then — including dependencies that were not in it yet.
+        for stage in ("combined", "jarjar"):
+            jars = stages.get(stage, [])
+            if not jars:
+                continue
+            merged, merged_at = max(jars, key=lambda item: item[1])
+            if merged_at - compiled_at <= gap_seconds:
+                continue
+            findings.append(
+                {
+                    "check": "merged-stale-classes",
+                    "module": variant.parent.name,
+                    "variant": variant.name,
+                    "severity": "suspect",
+                    "detail": f"{stage}/{merged.name} merged {stamp(merged_at)} from javac "
+                    f"compiled {stamp(compiled_at)} "
+                    f"({int((merged_at - compiled_at) // 3600)}h older)",
+                }
+            )
+            break
+    return findings
+
+
+def bp_modules(text: str) -> list:
+    """(kind, name, {lib field: [names]}) for each module block in one Android.bp."""
+    modules = []
+    at = 0
+    while True:
+        match = BP_BLOCK.search(text, at)
+        if not match:
+            return modules
+        kind = match.group(1)
+        start = text.find("{", match.end() - 1)
+        depth = 0
+        quoted = False
+        pos = start
+        while pos < len(text):
+            character = text[pos]
+            if quoted:
+                if character == "\\":
+                    pos += 2
+                    continue
+                if character == '"':
+                    quoted = False
+            elif character == '"':
+                quoted = True
+            elif text.startswith("//", pos):
+                newline = text.find("\n", pos)
+                pos = len(text) if newline < 0 else newline
+                continue
+            elif text.startswith("/*", pos):
+                end = text.find("*/", pos)
+                pos = len(text) if end < 0 else end + 2
+                continue
+            elif character == "{":
+                depth += 1
+            elif character == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            pos += 1
+        body = text[start + 1 : pos]
+        name = re.search(r'name\s*:\s*"([^"]+)"', body)
+        if name:
+            libs = {}
+            # extra fields: `exclude_static_libs` and `strip_deps` name libraries
+            # whose classes are legitimately left out of the merged jar, so the
+            # dependency checks must not read their absence as a missing merge.
+            for field in STALE_LIB_FIELDS + ("exclude_static_libs", "strip_deps"):
+                found = re.search(rf"\b{field}\s*:\s*\[(.*?)\]", body, re.S)
+                if not found:
+                    continue
+                values = [
+                    prop or literal
+                    for prop, literal in re.findall(r':"([^"]+)"|"([^"]+)"', found.group(1))
+                ]
+                if values:
+                    libs[field] = values
+            rules = re.search(r'\bjarjar_rules\s*:\s*"([^"]+)"', body)
+            if rules:
+                libs["jarjar_rules"] = [rules.group(1)]
+            modules.append((kind, name.group(1), libs))
+        at = pos + 1
+
+
+def bp_module(tree: Path, intermediates: Path, module: str, dirs: dict, cache: dict):
+    """One module's Android.bp block, found through its intermediates directory.
+
+    Soong keeps a module's intermediates under the module's own source path, so
+    the directory the build already used is also where its Android.bp is. That
+    turns a lookup into one small file read instead of a walk of the whole tree,
+    which takes minutes on a slow disk.
+    """
+    if module in cache:
+        return cache[module]
+    found = None
+    for location in sorted(dirs.get(module, ())):
+        try:
+            relative = location.relative_to(intermediates)
+        except ValueError:
+            continue
+        # The intermediates directory is named after the module, so the Android.bp
+        # that defines it is one level up: <source dir>/<module name>/<variant>.
+        for candidate in (relative.parent, relative):
+            path = tree / candidate / "Android.bp"
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(errors="replace")
+            except OSError:
+                continue
+            # A java_sdk_library generates <name>.impl without declaring it, so an
+            # impl module resolves through the library it belongs to.
+            base = module[: -len(".impl")] if module.endswith(".impl") else ""
+            for kind, name, libs in bp_modules(text):
+                if name == module or (base and name == base):
+                    found = {"kind": kind, "libs": libs, "dir": path.parent}
+                    break
+            if found:
+                break
+        if found:
+            break
+    cache[module] = found
+    return found
+
+
+def jars_under(directory: Path, cache: dict) -> list:
+    """Every jar in a module's intermediates, dex output excluded."""
+    key = str(directory)
+    if key in cache:
+        return cache[key]
+    found = []
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = [d for d in dirs if d != STALE_DEX_STAGE]
+        for name in files:
+            if name.endswith(".jar"):
+                found.append(Path(root, name))
+    cache[key] = found
+    return found
+
+
+def check_static_deps(index: dict, tree: Path, intermediates: Path, cache: dict = None) -> list:
+    """Dependencies of dexed modules that produced no jar of their own."""
+    findings = []
+    dirs = module_dirs(index)
+    cache = {} if cache is None else cache
+    jar_cache = {}
+    for variant, stages in sorted(index.items()):
+        if STALE_DEX_STAGE not in stages:
+            continue
+        module = variant.parent.name
+        entry = bp_module(tree, intermediates, module, dirs, cache)
+        if not entry:
+            continue
+        for field in STALE_LIB_FIELDS:
+            for dep in entry["libs"].get(field, []):
+                if dep.startswith(":"):
+                    continue
+                known = bp_module(tree, intermediates, dep, dirs, cache)
+                if known and known["kind"] in STALE_PREBUILT_KINDS:
+                    continue
+                locations = dirs.get(dep)
+                if not locations:
+                    findings.append(
+                        {
+                            "check": "dep-without-jar",
+                            "severity": "info",
+                            "module": module,
+                            "variant": variant.name,
+                            "detail": f"{field} dependency {dep} has no intermediates "
+                            "directory (a prebuilt, or never built here)",
+                        }
+                    )
+                    continue
+                if any(jars_under(location, jar_cache) for location in locations):
+                    continue
+                source_only = bool(known and known["libs"].get("static_libs"))
+                findings.append(
+                    {
+                        "check": "dep-without-jar",
+                        "severity": "suspect" if not source_only else "info",
+                        "module": module,
+                        "variant": variant.name,
+                        "detail": f"{field} dependency {dep} has no jar under "
+                        f"{sorted(str(location) for location in locations)[0]}"
+                        + (" (its classes come from its own static_libs)" if source_only else ""),
+                    }
+                )
+    return findings
+
+
+def check_boot_jars(out: Path, index: dict) -> list:
+    """Jars on a dexpreopt classpath that no variant produced dex for."""
+    findings = []
+    dex_names = set()
+    for stages in index.values():
+        for path, _mtime in stages.get(STALE_DEX_STAGE, []):
+            dex_names.add(path.name)
+    seen = set()
+    for config in sorted(out.glob("target/product/*/dexpreopt_config/*_dexpreopt.config")):
+        try:
+            text = config.read_text(errors="replace")
+        except OSError:
+            continue
+        for token in re.findall(r"[^\s=:]+\.jar", text):
+            name = os.path.basename(token)
+            if name in seen:
+                continue
+            seen.add(name)
+            if name not in dex_names:
+                findings.append(
+                    {
+                        # Named by jar, not by module, so this is a lead to check by
+                        # hand rather than a verdict: prebuilts and jars whose dex is
+                        # spelled differently land here too.
+                        "check": "boot-jar-without-dex",
+                        "severity": "info",
+                        "module": name[: -len(".jar")],
+                        "variant": config.name,
+                        "detail": f"{name} is on {config.name}'s classpath but no variant dexed it",
+                    }
+                )
+    return findings
+
+
+def jar_class_names(path: Path) -> set:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return {name for name in archive.namelist() if name.endswith(".class")}
+    except (OSError, zipfile.BadZipFile):
+        return set()
+
+
+def check_variants(index: dict) -> list:
+    """Compare the class set each variant of a module merged, stage by stage.
+
+    Only the same stage is compared: a turbine header jar carries its
+    dependencies' classes and a stubs jar carries only the API, so mixing them
+    would report noise. The failure this looks for was one variant's merged jar
+    with the AIDL classes and another variant's with none.
+    """
+    findings = []
+    by_jar = {}
+    for variant, stages in index.items():
+        for stage in STALE_CLASS_STAGES:
+            for path, _mtime in stages.get(stage, []):
+                by_jar.setdefault((variant.parent.name, stage, path.name), []).append((variant.name, path))
+
+    cache = {}
+    for (module, stage, jar_name), entries in sorted(by_jar.items()):
+        names = {variant for variant, _path in entries}
+        if len(names) < 2:
+            continue
+        sets = {}
+        for variant, path in entries:
+            key = str(path)
+            if key not in cache:
+                cache[key] = jar_class_names(path)
+            if cache[key]:
+                sets.setdefault(variant, (stage, cache[key]))
+        variants = sorted(sets)
+        if len(variants) < 2:
+            continue
+        base = variants[0]
+        for other in variants[1:]:
+            left, right = sets[base][1], sets[other][1]
+            missing = left - right
+            extra = right - left
+            noise = max(10, int(0.05 * max(len(left), len(right))))
+            if max(len(missing), len(extra)) <= noise:
+                continue
+            findings.append(
+                {
+                    "check": "variant-class-mismatch",
+                    "severity": "suspect",
+                    "module": module,
+                    "variant": other,
+                    "detail": f"{jar_name}: {sets[base][0]} has {len(left)} classes, "
+                    f"{sets[other][0]} has {len(right)} "
+                    f"({len(missing)} only in {base}, {len(extra)} only in {other})",
+                }
+            )
+    return findings
+
+
+def variants_by_module(index: dict) -> dict:
+    """module directory -> {variant name: {stage: [(jar, mtime)]}}.
+
+    The read index is keyed by variant directory, while everything a module's
+    Android.bp block describes is keyed by the module directory one level up.
+    """
+    by_dir = {}
+    for variant, stages in index.items():
+        by_dir.setdefault(variant.parent, {})[variant.name] = stages
+    return by_dir
+
+
+def dep_javac_jars(dep: str, variant_name: str, dirs: dict, by_dir: dict) -> list:
+    """The javac jars of a dependency, preferring the variant doing the merging.
+
+    javac is the pre-merge stage, so these hold the dependency's own classes and
+    nothing from its own dependencies — which is exactly what a merge should
+    have contributed.
+    """
+    fallback = []
+    for location in sorted(dirs.get(dep, ())):
+        variants = by_dir.get(location, {})
+        javac = [path for path, _mtime in variants.get(variant_name, {}).get("javac", [])]
+        if javac:
+            return javac
+        for stages in variants.values():
+            fallback.extend(path for path, _mtime in stages.get("javac", []))
+    return fallback
+
+
+def jar_simple_names(path: Path, cache: dict) -> set:
+    """The class simple names in a jar, package dropped.
+
+    Package is dropped on purpose: a jarjar rule legitimately repackages a
+    dependency (conscrypt moves com.google.flatbuffers.** to
+    com.android.org.conscrypt.internal.flatbuffers.@1), and the name that
+    survives that is the simple one.
+    """
+    key = str(path)
+    if key not in cache:
+        cache[key] = {
+            name.rsplit("/", 1)[-1][: -len(".class")] for name in jar_class_names(path)
+        }
+    return cache[key]
+
+
+def jarjar_renamed_classes(rules_path: Path) -> set:
+    """Simple class names a jarjar rules file rewrites to a different name.
+
+    `rule android.sysprop.** com.android.system.virtualmachine.sysprop.@1` only
+    moves a package, so the simple names survive and a merge can still be
+    compared by them. `rule ...BuildFlags** ...AvfInternalBuildFlags@1` renames
+    the class itself, and a jar merged through that rule cannot be compared with
+    the dependency's javac jar by name at all.
+    """
+    renamed = set()
+    try:
+        text = rules_path.read_text(errors="replace")
+    except OSError:
+        return renamed
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line.startswith("rule "):
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source, dest = parts[1], parts[2]
+        # `.@1` on its own is jarjar's package version marker, so the class name
+        # is preserved; `Something@1` renames the class to Something.
+        if re.search(r"\.@\d+$", dest):
+            continue
+        source_name = source.rstrip("*").rsplit(".", 1)[-1]
+        dest_name = re.sub(r"@\d+$", "", dest.rstrip("*").rsplit(".", 1)[-1])
+        if source_name and dest_name and source_name != dest_name:
+            renamed.add(source_name)
+    return renamed
+
+
+def check_merged_deps(index: dict, tree: Path, intermediates: Path, cache: dict = None) -> list:
+    """A merged jar that lacks the classes of a static dependency.
+
+    This is the conscrypt shape: its static_libs names flatbuffers-java, but the
+    merged jar was produced from a `combined` made before that dependency was
+    there, so it carried 452 conscrypt classes and not one of the 68 flatbuffers
+    classes — while conscrypt's own dex references them, which is what fails
+    downstream. A timestamp gap does not catch it when the stale piece is the
+    older half; only the jar contents do.
+    """
+    findings = []
+    dirs = module_dirs(index)
+    by_dir = variants_by_module(index)
+    cache = {} if cache is None else cache
+    names = {}
+    for variant, stages in sorted(index.items()):
+        if STALE_DEX_STAGE not in stages:
+            continue
+        merged = None
+        for stage in STALE_MERGED_STAGES:
+            jars = stages.get(stage)
+            if jars:
+                merged, merged_stage = max(jars, key=lambda item: item[1])[0], stage
+                break
+        if merged is None:
+            continue
+        module = variant.parent.name
+        entry = bp_module(tree, intermediates, module, dirs, cache)
+        if not entry:
+            continue
+        excluded = set(entry["libs"].get("exclude_static_libs", []))
+        excluded |= set(entry["libs"].get("strip_deps", []))
+        renamed = set()
+        for rules_name in entry["libs"].get("jarjar_rules", []):
+            if entry.get("dir"):
+                renamed |= jarjar_renamed_classes(Path(entry["dir"]) / rules_name)
+        # Read the merged jar only once a dependency is worth comparing against,
+        # and only once per variant: reading jars is what makes this check cost
+        # about a second over the whole tree.
+        merged_names = None
+        emptied = False
+        for field in ("static_libs", "impl_only_static_libs"):
+            for dep in entry["libs"].get(field, []):
+                if dep.startswith(":") or dep in excluded:
+                    continue
+                known = bp_module(tree, intermediates, dep, dirs, cache)
+                if known and known["kind"] in STALE_PREBUILT_KINDS:
+                    continue
+                dep_names = set()
+                for jar in dep_javac_jars(dep, variant.name, dirs, by_dir):
+                    dep_names |= jar_simple_names(jar, names)
+                if renamed:
+                    dep_names = {
+                        name
+                        for name in dep_names
+                        if not any(name == r or name.startswith(r + "$") for r in renamed)
+                    }
+                if len(dep_names) < 3:
+                    continue
+                if merged_names is None:
+                    merged_names = jar_simple_names(merged, names)
+                    if not merged_names:
+                        # An empty merged jar loses every dependency at once, so
+                        # report the variant once, naming the pre-merge jar it
+                        # emptied, rather than once per static_lib.
+                        # framework-virtualization.impl was exactly this: 9
+                        # sources, javac and jarjar both 0 classes, combined 156
+                        # from its static libs (jarjar aborts silently when a
+                        # `keep` rule names a class not in its input).
+                        # Skip the stage being probed: when a variant's merged
+                        # stage is `combined`, probing `combined` would read the
+                        # empty jar again and give up, leaving the variant to be
+                        # reported once per dependency.
+                        source = None
+                        for earlier in STALE_PRE_MERGE_STAGES:
+                            if earlier == merged_stage:
+                                continue
+                            jars = stages.get(earlier)
+                            if not jars:
+                                continue
+                            jar = max(jars, key=lambda item: item[1])[0]
+                            source_names = jar_simple_names(jar, names)
+                            if len(source_names) >= 3:
+                                source = (earlier, jar.name, len(source_names))
+                                break
+                            # A stage with almost nothing in it cannot say what
+                            # the merge lost, so keep walking back the chain.
+                        if source:
+                            earlier, source_name, source_count = source
+                            findings.append(
+                                {
+                                    "check": "merged-without-dep-classes",
+                                    "severity": "suspect",
+                                    "module": module,
+                                    "variant": variant.name,
+                                    "detail": f"{merged_stage}/{merged.name} holds no "
+                                    f"classes at all while {earlier}/{source_name} holds "
+                                    f"{source_count}: the merge kept none of them",
+                                }
+                            )
+                            emptied = True
+                            break
+                missing = dep_names - merged_names
+                # A jarjar rule can drop a class or two on purpose, but a fifth
+                # of a dependency gone is not filtering, it is a missing merge.
+                if len(missing) < max(3, len(dep_names) // 5):
+                    continue
+                findings.append(
+                    {
+                        "check": "merged-without-dep-classes",
+                        "severity": "suspect",
+                        "module": module,
+                        "variant": variant.name,
+                        "detail": f"{field} dependency {dep} contributes {len(dep_names)} "
+                        f"classes, {len(missing)} of them absent from "
+                        f"{merged_stage}/{merged.name}",
+                    }
+                )
+            if emptied:
+                break
+    return findings
+
+
+def print_stale(findings: list, summary: dict, show_all: bool = False) -> None:
+    order = [
+        ("dex-older-than-classes", "dex older than its classes"),
+        ("merged-stale-classes", "class jars merged long after they were compiled"),
+        ("merged-without-dep-classes", "merged jars missing a dependency's classes"),
+        ("dep-without-jar", "dependencies that produced no jar"),
+        ("boot-jar-without-dex", "classpath jars with no dex to match"),
+        ("variant-class-mismatch", "variants that merged different classes"),
+    ]
+    for check, title in order:
+        selected = [item for item in findings if item["check"] == check]
+        if not selected:
+            continue
+        print(f"\n{title} ({len(selected)})")
+        shown = selected if show_all else selected[:STALE_SHOW]
+        for item in shown:
+            where = item.get("variant") or item.get("module")
+            print(f"  [{item['severity']:7}] {item.get('module', '')}  {where}")
+            print(f"            {item['detail']}")
+        if len(shown) < len(selected):
+            print(f"  … {len(selected) - len(shown)} more (pass --all to list them)")
+    broken = [item for item in findings if item["severity"] == "stale"]
+    print(
+        f"\n{summary['variants']} variants, {summary['modules']} modules, "
+        f"{len(findings)} findings, {len(broken)} that a build is guaranteed to miss"
+    )
+
+
+def cmd_stale(argv: list) -> int:
+    tree = Path.cwd()
+    out_dir = ""
+    gap_hours = STALE_GAP_HOURS
+    as_json = False
+    want_variants = False
+    show_all = False
+
+    rest = list(argv)
+    while rest:
+        part = rest.pop(0)
+        if part in {"-h", "--help"}:
+            print(STALE_DOC)
+            return 0
+        if part == "--tree" and rest:
+            tree = Path(rest.pop(0)).expanduser()
+        elif part.startswith("--tree="):
+            tree = Path(part.split("=", 1)[1]).expanduser()
+        elif part == "--out" and rest:
+            out_dir = rest.pop(0)
+        elif part.startswith("--out="):
+            out_dir = part.split("=", 1)[1]
+        elif part == "--gap-hours" and rest:
+            try:
+                gap_hours = float(rest.pop(0))
+            except ValueError:
+                print("[stale] --gap-hours wants a number", file=sys.stderr)
+                return 2
+        elif part.startswith("--gap-hours="):
+            try:
+                gap_hours = float(part.split("=", 1)[1])
+            except ValueError:
+                print("[stale] --gap-hours wants a number", file=sys.stderr)
+                return 2
+        elif part == "--variants":
+            want_variants = True
+        elif part == "--all":
+            show_all = True
+        elif part == "--json":
+            as_json = True
+        else:
+            print(f"[stale] unknown option {part!r} — see --help", file=sys.stderr)
+            return 2
+
+    tree = tree.resolve()
+    out = stale_out_dir(tree, out_dir)
+    intermediates = out / "soong" / ".intermediates"
+    if not intermediates.is_dir():
+        print(f"[stale] no soong intermediates under {out}", file=sys.stderr)
+        return 2
+
+    if not as_json:
+        print(f"[stale] out dir  {out}", file=sys.stderr)
+    index = variant_index(intermediates)
+    summary = {"variants": len(index), "modules": len(module_dirs(index)), "out": str(out)}
+    if not as_json:
+        print(
+            f"[stale] read {summary['variants']} variants of {summary['modules']} modules",
+            file=sys.stderr,
+        )
+
+    findings = check_dex_staleness(index, gap_hours * 3600)
+    bp_cache = {}
+    findings.extend(check_static_deps(index, tree, intermediates, bp_cache))
+    findings.extend(check_merged_deps(index, tree, intermediates, bp_cache))
+    if not as_json:
+        print(
+            f"[stale] resolved {sum(1 for value in bp_cache.values() if value)} of "
+            f"{len(bp_cache)} module definitions",
+            file=sys.stderr,
+        )
+    findings.extend(check_boot_jars(out, index))
+    if want_variants:
+        if not as_json:
+            print("[stale] comparing variant class sets", file=sys.stderr)
+        findings.extend(check_variants(index))
+
+    if as_json:
+        print(json.dumps({"summary": summary, "findings": findings}, indent=2))
+    else:
+        print_stale(findings, summary, show_all)
+    # Only a proven fault gates a script: a dex that cannot contain its classes.
+    # The rest are leads, and a stale out dir legitimately has many.
+    return 1 if any(item["severity"] == "stale" for item in findings) else 0
+
+
+SERVICE_NAME = "build-queue-report.service"
+
+
+def service_unit(target: Path) -> str:
+    """A user unit that keeps `watch` running without a terminal attached."""
+    return (
+        "[Unit]\n"
+        "Description=AOSP build queue reporter\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={target} watch\n"
+        "Restart=always\n"
+        "RestartSec=10\n"
+        "Nice=10\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def run_quiet(command: list, timeout: int = 30):
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def install_service(target: Path) -> int:
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        print("[setup] no systemctl on this machine, so there is no user service to install", file=sys.stderr)
+        return 1
+
+    unit_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd" / "user"
+    unit = unit_dir / SERVICE_NAME
+    try:
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit.write_text(service_unit(target))
+    except OSError as error:
+        print(f"[setup] cannot write {unit}: {error}", file=sys.stderr)
+        return 1
+    print(f"[setup] wrote {unit}", flush=True)
+
+    for command in (
+        [systemctl, "--user", "daemon-reload"],
+        [systemctl, "--user", "enable", "--now", SERVICE_NAME],
+    ):
+        result = run_quiet(command)
+        if result is None or result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip() if result else "could not run systemctl"
+            label = " ".join([os.path.basename(command[0]), *command[1:]])
+            print(f"[setup] {label}: {detail.splitlines()[-1] if detail else 'failed'}", file=sys.stderr)
+            return 1
+
+    active = run_quiet([systemctl, "--user", "is-active", SERVICE_NAME])
+    state = (active.stdout or "").strip() if active else "unknown"
+
+    # A user manager only starts without a login session when lingering is on.
+    user = getpass.getuser()
+    linger = run_quiet(["loginctl", "show-user", user, "-p", "Linger"])
+    lingering = bool(linger and "Linger=yes" in linger.stdout)
+    if not lingering:
+        enabling = run_quiet(["loginctl", "enable-linger", user])
+        lingering = bool(enabling and enabling.returncode == 0)
+        if not lingering:
+            print(f"[setup] for reporting before you log in after a reboot: sudo loginctl enable-linger {user}", file=sys.stderr)
+
+    print(
+        f"[setup] {SERVICE_NAME} is {state or 'unknown'}"
+        + (", and starts at boot" if lingering else ", and starts when you log in after a reboot"),
+        flush=True,
+    )
+    print(f"[setup] its log: journalctl --user -u {SERVICE_NAME} -n 20", flush=True)
+    return 0 if state == "active" else 1
+
+
+def cmd_setup(argv: list) -> int:
+    """One step on a new machine: install here, keep the token, prove it works."""
+    global URL, TOKEN_OVERRIDE
+
+    site = DEFAULT_URL
+    prefix = "~/.local/bin"
+    service = False
+    rest = list(argv)
+    while rest:
+        part = rest.pop(0)
+        if part == "--url" and rest:
+            site = rest.pop(0)
+        elif part.startswith("--url="):
+            site = part.split("=", 1)[1]
+        elif part == "--prefix" and rest:
+            prefix = rest.pop(0)
+        elif part.startswith("--prefix="):
+            prefix = part.split("=", 1)[1]
+        elif part in {"--service", "--systemd"}:
+            service = True
+        else:
+            print(f"[setup] unknown option {part!r}", file=sys.stderr)
+            return 2
+    site = site.rstrip("/")
+
+    target_dir = Path(prefix).expanduser().resolve()
+    target = target_dir / "build-queue-report"
+    token_file = target_dir / ".build-report-token"
+    url_file = target_dir / ".build-report-url"
+
+    if DRY_RUN:
+        print(f"[setup] would install to {target}")
+        print(f"[setup] would take the token at a hidden prompt and keep it in {token_file}")
+        print(f"[setup] would test a push to {site}")
+        if service:
+            print(f"[setup] would install {SERVICE_NAME} running {target} watch, enabled at boot")
+        return 0
+
+    source = Path(__file__).resolve()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if not target.exists() or target.resolve() != source:
+            temp = target.with_name(target.name + ".tmp")
+            temp.write_bytes(source.read_bytes())
+            os.chmod(temp, 0o755)
+            os.replace(temp, target)
+            print(f"[setup] installed {target}", flush=True)
+        else:
+            print(f"[setup] already installed at {target}", flush=True)
+    except OSError as error:
+        print(f"[setup] cannot install into {target_dir}: {error}", file=sys.stderr)
+        return 1
+
+    stored = beside(".build-report-token")
+    try:
+        stored = token_file.read_text().strip() or stored
+    except OSError:
+        pass
+
+    secret = os.environ.get("BUILD_REPORT_TOKEN", "").strip() or stored
+    print(f"[setup] reporting to {site}", flush=True)
+
+    for attempt in range(3):
+        keep = " (Enter keeps the stored one)" if secret else ""
+        try:
+            typed = getpass.getpass(f"[setup] paste the report token{keep}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n[setup] no token entered", file=sys.stderr)
+            return 1
+        if typed:
+            secret = typed
+        if not secret:
+            print("[setup] a token is required", file=sys.stderr)
+            continue
+        if any(character.isspace() for character in secret):
+            print("[setup] that value has a space or newline in it — copy the single line again", file=sys.stderr)
+            secret = ""
+            continue
+
+        # The site is the only thing that can say whether the token is right.
+        URL = site
+        TOKEN_OVERRIDE = secret
+        print("[setup] checking the token with a test push…", file=sys.stderr)
+        ok, problem = post(payload())
+        if ok:
+            break
+        print(f"[setup] test push failed: {problem}", file=sys.stderr)
+        if "HTTP 401" in problem or "HTTP 403" in problem:
+            secret = ""
+            print("[setup] the site rejected that token, try again", file=sys.stderr)
+            continue
+        # Reaching the site is a different problem from which token was pasted.
+        return 1
+    else:
+        print("[setup] giving up after three tries; nothing was saved", file=sys.stderr)
+        return 1
+
+    try:
+        for path, value in ((token_file, secret), (url_file, site)):
+            temp = path.with_name(path.name + ".tmp")
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(value + "\n")
+            os.replace(temp, path)
+            os.chmod(path, 0o600)
+    except OSError as error:
+        print(f"[setup] the token works but cannot be stored: {error}", file=sys.stderr)
+        return 1
+
+    print("[setup] ready: test push accepted and the token is saved", flush=True)
+    if service:
+        code = install_service(target)
+        if code != 0:
+            print(f"[setup] keep it live by hand instead:  {target} watch", file=sys.stderr)
+        return code
+    print(f"[setup] keep the queue live with:  {target} watch", flush=True)
+    print(f"[setup] under tmux:  tmux new -s builds '{target} watch'", flush=True)
+    print("[setup] for build output too, patch the trees once:", flush=True)
+    print("  find ~/android -maxdepth 2 -name android-build.sh -printf '%h\\n' | xargs -r " + str(target) + " install")
+    return 0
+
+
+def cmd_run(argv: list) -> int:
+    if not argv:
+        print("usage: build-queue-report.py run <tree-dir> <lunch-target> [targets...]", file=sys.stderr)
+        return 2
+
+    tree = Path(argv[0]).expanduser().resolve()
+    args = argv[1:]
+    script = tree / "android-build.sh"
+    if not script.exists():
+        print(f"[report] no android-build.sh in {tree}", file=sys.stderr)
+        return 2
+
+    device = device_of(args[0]) if args else ""
+    LOGS.mkdir(parents=True, exist_ok=True)
+
+    job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{device or 'build'}"
+    log_path = LOGS / f"{job_id}.log"
+
+    started = now_ms()
+    payload_current = {
+        "id": job_id,
+        "pid": None,
+        "tree": tree.name,
+        "device": device,
+        "build": " ".join(args),
+        "startedAt": started,
+        "log": str(log_path),
+    }
+
+
+
+    # The child must skip its own hook, or it would hand straight back to us.
+    env = dict(os.environ)
+    env["BUILD_QUEUE_WRAPPED"] = "1"
+
+    # BUILD_LOG wins over the target list inside android-build.sh, so one left in
+    # this shell by another build would quietly send `m bacon` on this device into
+    # that build's log (a zippo_make.log for dubai). Drop one that does not name
+    # this build's file and let the script name the log itself.
+    expected_log = tree / f"{device or 'build'}_{log_name(args[1:])}.log"
+    inherited_log = env.pop("BUILD_LOG", "")
+    if inherited_log and os.path.realpath(inherited_log) != os.path.realpath(expected_log):
+        print(
+            f"[report] ignoring inherited BUILD_LOG={inherited_log}; "
+            f"this build logs to {expected_log}",
+            file=sys.stderr,
+        )
+
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log_file:
+        process = subprocess.Popen(
+            [str(script), *args],
+            cwd=str(tree),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            text=True,
+            errors="replace",
+        )
+        payload_current["pid"] = process.pid
+        # The script names its log from the target list and exports it before it
+        # takes the lock; this is that file, read here before the build starts so
+        # an appended log's earlier builds cannot be passed off as this one's.
+        build_log = expected_log
+        mark_start(build_log, log_start(build_log))
+        CURRENT_DIR.mkdir(parents=True, exist_ok=True)
+        current_file = CURRENT_DIR / f"pid-{process.pid}.json"
+        current_file.write_text(json.dumps(payload_current))
+
+        stop = threading.Event()
+
+        def reporter():
+            while not stop.wait(PUSH_SECONDS):
+                push(quiet=True)
+
+        threading.Thread(target=reporter, daemon=True).start()
+        push(quiet=True)
+
+        try:
+            assert process.stdout is not None
+            for line in process.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                log_file.write(line)
+                log_file.flush()
+            status = process.wait()
+        except KeyboardInterrupt:
+            process.wait()
+            status = process.returncode if process.returncode is not None else 130
+        finally:
+            stop.set()
+            try:
+                current_file.unlink()
+            except OSError:
+                pass
+
+    # The history must not point at the tree's log: the next build overwrites it.
+    # If the script wrote there instead of to stdout, the tee above is empty, so
+    # the tree's own output is what gets kept — from where this run started, so
+    # an appended log's earlier builds cannot leak into it.
+    start = log_start(build_log)
+    kept = tail_bytes(build_log, LOG_KEEP, start)
+    if kept:
+        try:
+            captured = log_path.stat().st_size
+        except OSError:
+            captured = 0
+        if len(kept) > captured:
+            try:
+                log_path.write_bytes(kept)
+            except OSError:
+                pass
+    # Where this build ended is where the next one begins.
+    try:
+        mark_start(build_log, build_log.stat().st_size)
+    except OSError:
+        pass
+
+    finished_at = now_ms()
+    entries = [
+        entry
+        for entry in history()
+        # A watcher may have recorded this build as ended when its row vanished;
+        # the real result and the log replace that guess.
+        if not (
+            entry.get("status") == "ended"
+            and entry.get("tree") == tree.name
+            and entry.get("build") == " ".join(args)
+            and abs(finished_at - (entry.get("finishedAt") or 0)) <= 900_000
+        )
+    ]
+    entries.append(
+        {
+            "id": job_id,
+            "tree": tree.name,
+            "device": device,
+            "build": " ".join(args),
+            "startedAt": started,
+            # `run` is called from the hook, after the lock is held, so its own
+            # start is the build's lock time.
+            "lockedAt": started,
+            "finishedAt": finished_at,
+            "status": "ok" if status == 0 else "failed",
+            "log": str(log_path),
+        }
+    )
+    HISTORY.write_text(json.dumps(entries[-12:], indent=2))
+    prune_logs()
+
+    push(quiet=True)
+    print(f"[report] finished with status {status}", file=sys.stderr)
+    return status
+
+
+def main(argv: list) -> int:
+    global DRY_RUN
+
+    if "--dry-run" in argv:
+        DRY_RUN = True
+        argv = [part for part in argv if part != "--dry-run"]
+
+    command = argv[0] if argv else "push"
+    rest = argv[1:]
+
+    if command in {"-h", "--help", "help"}:
+        print(__doc__)
+        return 0
+    if command == "dry-run":
+        DRY_RUN = True
+        print(json.dumps(payload(), indent=2))
+        return 0
+    if command == "run":
+        return cmd_run(rest)
+    if command == "push":
+        return cmd_push(rest)
+    if command == "watch":
+        return cmd_watch(rest)
+    if command == "install":
+        return cmd_install(rest)
+    if command == "stale":
+        return cmd_stale(rest)
+    if command == "setup":
+        return cmd_setup(rest)
+
+    print(
+        f"unknown command {command!r} — use setup, run, push, watch, install, stale, dry-run or --help",
+        file=sys.stderr,
+    )
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
